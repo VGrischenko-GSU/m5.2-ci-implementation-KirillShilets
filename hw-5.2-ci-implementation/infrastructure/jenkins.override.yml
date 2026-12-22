@@ -1,0 +1,3 @@
+services:
+  jenkins:
+    image: shilets-ci-jenkins:5.2

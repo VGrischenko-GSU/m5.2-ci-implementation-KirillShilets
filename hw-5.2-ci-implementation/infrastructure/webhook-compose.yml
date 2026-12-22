@@ -1,0 +1,24 @@
+services:
+  webhook-guard:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    read_only: true
+    user: "65534:65534"
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}
+    volumes:
+      - ./webhook-guard.py:/app/webhook-guard.py:ro
+    command: ["python", "-u", "/app/webhook-guard.py"]
+    networks:
+      - ci-net
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--url", "http://webhook-guard:8080"]
+    depends_on:
+      - webhook-guard
+    networks:
+      - ci-net
+networks:
+  ci-net:
+    external: true

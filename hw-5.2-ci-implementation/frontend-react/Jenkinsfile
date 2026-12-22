@@ -1,0 +1,89 @@
+pipeline {
+    agent any
+    options { disableConcurrentBuilds() }
+    tools { nodejs 'NodeJS' }
+    environment {
+        CI = 'true'
+        NODE_OPTIONS = '--openssl-legacy-provider'
+        NEXUS_URL = 'http://ci-nexus:8081'
+        DOCKER_REGISTRY = '127.0.0.1:5001'
+    }
+    stages {
+        stage('Checkout') { steps { checkout scm } }
+        stage('Install and build') {
+            steps { dir('mock-project/frontend-react') { sh 'npm ci --no-audit --no-fund --legacy-peer-deps && npm run build' } }
+        }
+        stage('Test') {
+            steps {
+                dir('mock-project/frontend-react') {
+                    sh '''#!/bin/sh
+                        set -eu
+                        npm test -- --watch=false --runInBand --coverage --json --outputFile=jest-results.json
+                        node "$WORKSPACE/hw-5.2-ci-implementation/scripts/jest-json-to-junit.js" jest-results.json jest-junit.xml
+                    '''
+                }
+            }
+            post { always { junit allowEmptyResults: false, testResults: 'mock-project/frontend-react/jest-junit.xml' } }
+        }
+        stage('SonarQube analysis') {
+            steps {
+                dir('mock-project/frontend-react') {
+                    withSonarQubeEnv(installationName: 'SonarQube', credentialsId: 'sonarqube-token-frontend') {
+                        withCredentials([string(credentialsId: 'sonarqube-token-frontend', variable: 'SONAR_TOKEN')]) {
+                            script {
+                                def scanner = tool 'SonarScanner'
+                                withEnv(["SCANNER_HOME=${scanner}"]) {
+                                    sh '''#!/bin/sh
+                                        set +x
+                                        "$SCANNER_HOME/bin/sonar-scanner" -Dsonar.projectKey=mock-ecommerce-frontend -Dsonar.sources=src -Dsonar.exclusions='**/*.test.js' -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info -Dsonar.token="$SONAR_TOKEN"
+                                    '''
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stage('Quality gate') { steps { timeout(time: 5, unit: 'MINUTES') { waitForQualityGate abortPipeline: true } } }
+        stage('Archive and publish') {
+            steps {
+                dir('mock-project/frontend-react') {
+                    sh 'jar -cMf "frontend-${BUILD_NUMBER}.zip" -C build .'
+                    archiveArtifacts artifacts: "frontend-${env.BUILD_NUMBER}.zip", fingerprint: true
+                    withCredentials([usernamePassword(credentialsId: 'nexus-credentials', usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASSWORD')]) {
+                        sh '''#!/bin/sh
+                            set +x
+                            set -eu
+                            curl -fsS -u "$NEXUS_USER:$NEXUS_PASSWORD" --upload-file "frontend-${BUILD_NUMBER}.zip" "$NEXUS_URL/repository/raw-snapshots/frontend/frontend-${BUILD_NUMBER}.zip"
+                        '''
+                    }
+                }
+            }
+        }
+        stage('Docker build and push') {
+            steps {
+                script {
+                    def branch = (env.BRANCH_NAME ?: 'local').toLowerCase().replaceAll(/[^a-z0-9_.-]+/, '-').replaceAll(/^[.-]+/, '').take(80)
+                    def revision = sh(returnStdout: true, script: 'git rev-parse --short=12 HEAD').trim()
+                    withEnv(["IMAGE_TAG=${branch}-${revision}", "IS_MAIN=${env.BRANCH_NAME == 'main'}"]) {
+                        withCredentials([usernamePassword(credentialsId: 'nexus-credentials', usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASSWORD')]) {
+                            sh '''#!/bin/sh
+                                set +x
+                                set -eu
+                                export DOCKER_CONFIG="$(mktemp -d)"
+                                trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                                printf '%s' "$NEXUS_PASSWORD" | docker login "$DOCKER_REGISTRY" -u "$NEXUS_USER" --password-stdin >/dev/null
+                                docker build -f hw-5.2-ci-implementation/frontend-react/Dockerfile -t "$DOCKER_REGISTRY/frontend:$IMAGE_TAG" mock-project/frontend-react
+                                docker push "$DOCKER_REGISTRY/frontend:$IMAGE_TAG"
+                                if [ "$IS_MAIN" = true ]; then
+                                  docker tag "$DOCKER_REGISTRY/frontend:$IMAGE_TAG" "$DOCKER_REGISTRY/frontend:latest"
+                                  docker push "$DOCKER_REGISTRY/frontend:latest"
+                                fi
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

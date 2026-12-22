@@ -1,0 +1,9 @@
+.git
+node_modules
+build
+coverage
+.scannerwork
+jest-results.json
+jest-junit.xml
+*.zip
+**/*.log

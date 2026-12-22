@@ -1,0 +1,85 @@
+pipeline {
+    agent any
+    options { disableConcurrentBuilds() }
+    tools { maven 'Maven'; jdk 'JDK17' }
+    environment {
+        NEXUS_URL = 'http://ci-nexus:8081'
+        DOCKER_REGISTRY = '127.0.0.1:5001'
+        JAVA_TOOL_OPTIONS = '-Xmx768m --add-opens=java.prefs/java.util.prefs=ALL-UNNAMED'
+    }
+    stages {
+        stage('Checkout') { steps { checkout scm } }
+        stage('Build and test') {
+            steps {
+                dir('mock-project/backend-springboot') {
+                    sh 'chmod +x gradlew && ./gradlew --no-daemon clean test bootJar'
+                }
+            }
+            post { always { junit allowEmptyResults: false, testResults: 'mock-project/backend-springboot/build/test-results/test/*.xml' } }
+        }
+        stage('SonarQube analysis') {
+            steps {
+                dir('mock-project/backend-springboot') {
+                    withSonarQubeEnv(installationName: 'SonarQube', credentialsId: 'sonarqube-token-backend') {
+                        withCredentials([string(credentialsId: 'sonarqube-token-backend', variable: 'SONAR_TOKEN')]) {
+                            script {
+                                def scanner = tool 'SonarScanner'
+                                withEnv(["SCANNER_HOME=${scanner}"]) {
+                                    sh '''#!/bin/sh
+                                        set +x
+                                        "$SCANNER_HOME/bin/sonar-scanner" -Dsonar.projectKey=mock-ecommerce-backend -Dsonar.sources=src/main/java -Dsonar.tests=src/test/java -Dsonar.java.binaries=build/classes/java/main -Dsonar.junit.reportPaths=build/test-results/test -Dsonar.coverage.jacoco.xmlReportPaths=build/reports/jacoco/test/jacocoTestReport.xml -Dsonar.token="$SONAR_TOKEN"
+                                    '''
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stage('Quality gate') { steps { timeout(time: 5, unit: 'MINUTES') { waitForQualityGate abortPipeline: true } } }
+        stage('Archive and publish') {
+            steps {
+                dir('mock-project/backend-springboot') {
+                    archiveArtifacts artifacts: 'build/libs/*.jar', fingerprint: true
+                    withCredentials([usernamePassword(credentialsId: 'nexus-credentials', usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASSWORD')]) {
+                        sh '''#!/bin/sh
+                            set +x
+                            set -eu
+                            jar_file=$(find build/libs -maxdepth 1 -name '*.jar' ! -name '*-plain.jar' | head -n 1)
+                            test -n "$jar_file"
+                            settings=$(mktemp)
+                            trap 'rm -f "$settings"' EXIT
+                            printf '<settings><servers><server><id>nexus-snapshots</id><username>%s</username><password>%s</password></server></servers></settings>' "$NEXUS_USER" "$NEXUS_PASSWORD" > "$settings"
+                            mvn -B -s "$settings" deploy:deploy-file -DrepositoryId=nexus-snapshots -Durl="$NEXUS_URL/repository/maven-snapshots/" -Dfile="$jar_file" -DgroupId=io.spring.realworld -DartifactId=backend -Dversion="1.0.${BUILD_NUMBER}-SNAPSHOT" -Dpackaging=jar -DgeneratePom=true
+                        '''
+                    }
+                }
+            }
+        }
+        stage('Docker build and push') {
+            steps {
+                script {
+                    def branch = (env.BRANCH_NAME ?: 'local').toLowerCase().replaceAll(/[^a-z0-9_.-]+/, '-').replaceAll(/^[.-]+/, '').take(80)
+                    def revision = sh(returnStdout: true, script: 'git rev-parse --short=12 HEAD').trim()
+                    withEnv(["IMAGE_TAG=${branch}-${revision}", "IS_MAIN=${env.BRANCH_NAME == 'main'}"]) {
+                        withCredentials([usernamePassword(credentialsId: 'nexus-credentials', usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASSWORD')]) {
+                            sh '''#!/bin/sh
+                                set +x
+                                set -eu
+                                export DOCKER_CONFIG="$(mktemp -d)"
+                                trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                                printf '%s' "$NEXUS_PASSWORD" | docker login "$DOCKER_REGISTRY" -u "$NEXUS_USER" --password-stdin >/dev/null
+                                docker build -f hw-5.2-ci-implementation/backend-springboot/Dockerfile -t "$DOCKER_REGISTRY/backend:$IMAGE_TAG" mock-project/backend-springboot
+                                docker push "$DOCKER_REGISTRY/backend:$IMAGE_TAG"
+                                if [ "$IS_MAIN" = true ]; then
+                                  docker tag "$DOCKER_REGISTRY/backend:$IMAGE_TAG" "$DOCKER_REGISTRY/backend:latest"
+                                  docker push "$DOCKER_REGISTRY/backend:latest"
+                                fi
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
