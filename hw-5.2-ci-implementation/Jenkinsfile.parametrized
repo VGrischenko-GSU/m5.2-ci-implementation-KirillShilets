@@ -1,0 +1,66 @@
+properties([parameters([
+    [$class: 'GitParameterDefinition', name: 'GIT_BRANCH', type: 'PT_BRANCH', defaultValue: 'main', branchFilter: 'origin/(.*)', sortMode: 'ASCENDING_SMART', selectedValue: 'DEFAULT', description: 'Git branch to build'],
+    [$class: 'ChoiceParameter', name: 'ENVIRONMENTS', description: 'Select one or more build environments', choiceType: 'PT_CHECKBOX', filterable: false,
+        script: [$class: 'GroovyScript',
+            script: [sandbox: true, script: "return ['dev:selected', 'staging', 'production']"],
+            fallbackScript: [sandbox: true, script: "return ['dev']"]]],
+    choice(name: 'COMPONENT', choices: ['backend', 'frontend', 'both'], description: 'Application component')
+])])
+
+pipeline {
+    agent any
+    options { disableConcurrentBuilds() }
+    tools { nodejs 'NodeJS'; jdk 'JDK17' }
+    environment { CI = 'true'; NODE_OPTIONS = '--openssl-legacy-provider'; JAVA_TOOL_OPTIONS = '-Xmx768m --add-opens=java.prefs/java.util.prefs=ALL-UNNAMED' }
+    stages {
+        stage('Validate and checkout') {
+            steps {
+                script {
+                    def permitted = ['dev', 'staging', 'production']
+                    def environments = (params.ENVIRONMENTS ?: '').split(',').collect { it.trim() }.findAll { it }
+                    if (!environments || environments.any { !permitted.contains(it) }) { error 'Select at least one valid environment.' }
+                    if (!(params.COMPONENT in ['backend','frontend','both'])) { error 'Invalid component.' }
+                    if (!(params.GIT_BRANCH ==~ /[A-Za-z0-9][A-Za-z0-9._\/-]*/)) { error 'Invalid branch.' }
+                    env.SELECTED_ENVIRONMENTS = environments.join(',')
+                    def origin = scm.userRemoteConfigs[0]
+                    checkout scmGit(branches: [[name: "*/${params.GIT_BRANCH}"]], userRemoteConfigs: [[url: origin.url, credentialsId: origin.credentialsId]])
+                    sh 'rm -rf "$WORKSPACE/ci-artifacts"'
+                }
+            }
+        }
+        stage('Build selected environments') {
+            steps {
+                script {
+                    def apiRoots = [dev:'http://localhost:8080/api', staging:'https://staging.example.invalid/api', production:'https://production.example.invalid/api']
+                    env.SELECTED_ENVIRONMENTS.split(',').each { target ->
+                        echo "Building ${params.COMPONENT} for ${target}"
+                        withEnv(["CI_TARGET_ENV=${target}", "REACT_APP_API_ROOT=${apiRoots[target]}"]) {
+                            if (params.COMPONENT in ['backend','both']) {
+                                dir('mock-project/backend-springboot') {
+                                    sh 'chmod +x gradlew && ./gradlew --no-daemon clean test bootJar'
+                                    junit 'build/test-results/test/*.xml'
+                                    sh 'mkdir -p "$WORKSPACE/ci-artifacts/$CI_TARGET_ENV/backend" && cp build/libs/*.jar "$WORKSPACE/ci-artifacts/$CI_TARGET_ENV/backend/"'
+                                }
+                            }
+                            if (params.COMPONENT in ['frontend','both']) {
+                                dir('mock-project/frontend-react') {
+                                    sh '''#!/bin/sh
+                                        set -eu
+                                        npm ci --no-audit --no-fund --legacy-peer-deps
+                                        npm run build
+                                        npm test -- --watch=false --runInBand --coverage --json --outputFile=jest-results.json
+                                        node "$WORKSPACE/hw-5.2-ci-implementation/scripts/jest-json-to-junit.js" jest-results.json jest-junit.xml
+                                        mkdir -p "$WORKSPACE/ci-artifacts/$CI_TARGET_ENV/frontend"
+                                        jar -cMf "$WORKSPACE/ci-artifacts/$CI_TARGET_ENV/frontend/frontend.zip" -C build .
+                                    '''
+                                    junit 'jest-junit.xml'
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post { success { archiveArtifacts artifacts: 'ci-artifacts/**/*', fingerprint: true } }
+}
