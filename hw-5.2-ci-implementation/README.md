@@ -40,7 +40,7 @@ The SonarQube Community Build does not provide independent branch analysis in th
 
 `infrastructure/webhook-guard.py` accepts only POST requests to `/github-webhook/`, checks `X-Hub-Signature-256` using a local secret, and forwards valid payloads to Jenkins. `webhook-compose.yml` runs the guard and an outbound Cloudflare Quick Tunnel. Supply `WEBHOOK_SECRET` from a local ignored `.env` or `--env-file`; do not commit it. The temporary Quick Tunnel URL changes on restart and has no uptime guarantee. Create the GitHub webhook manually with that HTTPS URL, JSON content type, the same secret and push events. Confirm a delivery is successful and verify a commit automatically starts the intended pipeline.
 
-Do not expose Jenkins directly. Only the guard is connected to the public tunnel. The signed GitHub ping was accepted with HTTP 200; an automatic build from a GitHub push still needs to be checked after uploading the implementation. See `docs/verification.md` for the local test results and remaining checks.
+Do not expose Jenkins directly. Only the guard is connected to the public tunnel. The signed GitHub ping was accepted with HTTP 200. A GitHub push automatically started both multibranch jobs, and backend and frontend builds completed successfully. See `docs/verification.md` for the local test results and remaining checks.
 
 ## Manual verification
 
